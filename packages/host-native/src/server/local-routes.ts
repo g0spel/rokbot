@@ -3009,6 +3009,7 @@ export async function handleLocalRoute(
       const result = executeMigrationImport(deps.db, auth.user.id, pkg, {
         mergeUserMemory: body.mergeUserMemory !== false,
         selectedBotKeys: Array.isArray(body.selectedBotKeys) ? body.selectedBotKeys.map(String) : undefined,
+        scheduler: deps.scheduler,
       });
       deps.bus.publishAgentsSnapshot(auth.user.id);
       sendJson(res, 200, { ok: true, id: pkgId, ...result, secrets: [] });
