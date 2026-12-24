@@ -2112,7 +2112,7 @@ export async function handleLocalRoute(
   if (cuaResultMatch && method === 'POST') {
     const compId = decodeURIComponent(cuaResultMatch[1]!);
     const body = (await readJson(req, 16 * 1024 * 1024)) as Record<string, unknown>;
-    const requestId = String(body.requestId ?? '');
+    const requestId = String(body.requestId ?? body.commandId ?? '');
     if (!requestId) throw badRequest('requestId is required');
     const resultObj =
       body.result && typeof body.result === 'object' ? (body.result as Record<string, unknown>) : body;

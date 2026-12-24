@@ -114,7 +114,8 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        requestId: cmd.requestId,
+        // Legacy desktop builds report commandId instead of requestId.
+        commandId: cmd.requestId,
         result: { ok: true, action: 'screenshot', screenshotBase64: pngB64, mimeType: 'image/png', width: 120, height: 80 },
       }),
     });

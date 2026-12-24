@@ -237,7 +237,10 @@ describe('CuaDriver', () => {
       if (url.includes('/cua/pending')) {
         return new Response(
           JSON.stringify({
-            commands: [{ commandId: 'cmd-1', action: 'cua_screenshot', args: {} }],
+            commands: [
+              { requestId: 'req-1', action: 'cua_screenshot', args: {} },
+              { requestId: 'req-2', action: 'cua_not_a_real_action', args: {} },
+            ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -268,11 +271,16 @@ describe('CuaDriver', () => {
     });
 
     const processed = await relay.pollOnce();
-    expect(processed).toBe(1);
+    expect(processed).toBe(2);
     expect(registeredPayloads[0]?.cuaEnabled).toBe(true);
-    expect(postedResults).toHaveLength(1);
-    expect(postedResults[0]?.commandId).toBe('cmd-1');
+    expect(postedResults).toHaveLength(2);
+    expect(postedResults[0]?.requestId).toBe('req-1');
+    expect(postedResults[0]?.commandId).toBe('req-1');
     expect(postedResults[0]?.ok).toBe(true);
+    expect(postedResults[1]?.requestId).toBe('req-2');
+    expect(postedResults[1]?.commandId).toBe('req-2');
+    expect(postedResults[1]?.ok).toBe(false);
+    expect(String(postedResults[1]?.error)).toContain('Unsupported CUA action');
     expect(postedResults[0]?.mimeType).toBe('image/png');
     expect(typeof postedResults[0]?.screenshotBase64).toBe('string');
     relay.stop();

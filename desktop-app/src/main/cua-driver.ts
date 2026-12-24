@@ -1380,7 +1380,7 @@ export class CuaHostRelay {
           : [];
 
     for (const item of queue) {
-      const commandId = String(item.commandId ?? item.id ?? '');
+      const commandId = String(item.requestId ?? item.commandId ?? item.id ?? '');
       const action = String(item.action ?? item.tool ?? item.command ?? '');
       const args =
         item.args && typeof item.args === 'object'
@@ -1395,6 +1395,7 @@ export class CuaHostRelay {
           method: 'POST',
           path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
           body: {
+            requestId: commandId,
             commandId,
             ok: true,
             action: output.action,
@@ -1414,6 +1415,7 @@ export class CuaHostRelay {
             method: 'POST',
             path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
             body: {
+              requestId: commandId,
               commandId,
               ok: false,
               action,
