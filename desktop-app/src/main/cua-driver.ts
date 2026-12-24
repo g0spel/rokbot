@@ -13,6 +13,7 @@ import type {
 import { createOsInputDriver, type OsExecRunner } from './cua-os-drivers.js';
 import type { CredentialStore } from './credential-store.js';
 import type { HostBridge } from './host-bridge.js';
+import { executeLocalCommand } from './local-exec.js';
 import { MUTATING_CUA_ACTIONS, type LocalPermissionStore } from './local-permissions.js';
 import { computeLegacyMachineId, LegacyHostComputerBridge } from './legacy-host-computer.js';
 
@@ -46,6 +47,7 @@ export const CUA_TOOL_NAMES = [
   'cua_clipboard_read',
   'cua_clipboard_write',
   'cua_wait',
+  'local_exec',
 ] as const;
 
 export interface CuaWindowDescriptor {
@@ -112,6 +114,7 @@ export interface CuaDriverOptions {
   maxTextLength?: number;
   adapter?: CuaPlatformAdapter;
   permissionStore?: LocalPermissionStore;
+  userDataDir?: string;
   onStatusChange?: (snapshot: CuaDriverSnapshot) => void;
 }
 
@@ -195,6 +198,9 @@ function normalizeActionName(raw: string): string {
     cua_clipboard_read: 'cua_clipboard_read',
     clipboard_write: 'cua_clipboard_write',
     cua_clipboard_write: 'cua_clipboard_write',
+    local_exec: 'cua_local_exec',
+    cua_local_exec: 'cua_local_exec',
+    exec: 'cua_local_exec',
     wait: 'cua_wait',
     cua_wait: 'cua_wait',
     computer_screenshot: 'cua_screenshot',
@@ -219,6 +225,7 @@ export class CuaDriver {
   private readonly maxTextLength: number;
   private readonly adapter: CuaPlatformAdapter;
   private readonly permissionStore?: LocalPermissionStore;
+  private readonly userDataDir?: string;
   private readonly onStatusChange?: (snapshot: CuaDriverSnapshot) => void;
 
   private enabled: boolean;
@@ -239,6 +246,7 @@ export class CuaDriver {
     this.maxTextLength = Math.max(64, options.maxTextLength ?? 10_000);
     this.onStatusChange = options.onStatusChange;
     this.permissionStore = options.permissionStore;
+    this.userDataDir = options.userDataDir;
     this.adapter = options.adapter ?? createNullSafeAdapter(this.platform);
   }
 
@@ -376,7 +384,10 @@ export class CuaDriver {
       const target =
         appName ||
         (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
-        (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined);
+        (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
+        (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
+          ? rawArgs.command.trim().slice(0, 200)
+          : undefined);
       await this.permissionStore.checkAndConsume({
         tool: action,
         target,
@@ -480,7 +491,44 @@ export class CuaDriver {
 
       case 'cua_active_window': {
         const window = await this.adapter.getActiveWindow();
-        return { window };
+        // Mirror under `data`: the Host relay result assembly only passes
+        // through whitelisted fields plus `data`/`metadata`, so a bare
+        // `window` field would be dropped before reaching the model.
+        return { window, data: { window } };
+      }
+
+      case 'cua_local_exec': {
+        const command = typeof args.command === 'string' ? args.command.trim() : '';
+        if (!command) {
+          throw new Error('local_exec requires a non-empty command');
+        }
+        // Permission was already checked in executeCommand (cua_local_exec is
+        // a mutating action, target = command). executeLocalCommand adds the
+        // sensitive-path guard for cwd and path-like arguments; do not pass
+        // permissionStore again or a one-shot approval would be consumed twice.
+        const res = await executeLocalCommand(
+          {
+            command,
+            args: Array.isArray(args.args)
+              ? args.args.filter((a): a is string => typeof a === 'string')
+              : undefined,
+            cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
+            timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+            maxOutputBytes:
+              typeof args.maxOutputBytes === 'number' ? args.maxOutputBytes : undefined,
+          },
+          { userDataDir: this.userDataDir },
+        );
+        const data = {
+          exitCode: res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          timedOut: res.timedOut,
+          truncated: res.truncated,
+        };
+        // `data` survives the Host relay whitelist; top-level duplicates are
+        // for direct/local callers. Non-zero exit is an honest failure.
+        return { ok: res.exitCode === 0 && !res.timedOut, ...data, data };
       }
 
       case 'cua_list_windows': {

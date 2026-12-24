@@ -6,6 +6,8 @@ import { HostHttpClient, normaliseTranscript } from '@rokbot/protocol';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 import { uuid } from '../src/util/ids.js';
 import { makeDemoPng } from '../src/util/png.js';
+import { CUA_DRIVER_TOOLS } from '../src/connectors/catalog.js';
+import { CUA_KERNEL_TOOL_SPECS } from '../src/kernel/tools.js';
 
 describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flow', () => {
   let tmpDir: string;
@@ -72,7 +74,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     expect(mac).toBeTruthy();
     expect(mac!.cuaEnabled).toBe(true);
     expect(mac!.permissions.screenRecording).toBe('granted');
-    expect(mac!.tools.length).toBe(13);
+    expect(mac!.tools.length).toBe(15);
   });
 
   it('relays CUA commands to polling desktop via promise-backed queue and handles timeout', async () => {
@@ -180,5 +182,65 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     expect(imgCard).toBeTruthy();
     const imgData = await client.readAttachmentImage(imgCard.message.attachments[0]!.path);
     expect(imgData.dataUrl).toBe(`data:image/png;base64,${pngB64}`);
+  });
+
+  it('catalog exposes local_exec and cua_active_window; relay passes local_exec data through', async () => {
+    const names = CUA_DRIVER_TOOLS.map((t) => t.name);
+    expect(names).toContain('local_exec');
+    expect(names).toContain('cua_active_window');
+    const specNames = CUA_KERNEL_TOOL_SPECS.map((t) => t.name);
+    expect(specNames).toContain('plg_cua_driver_local_exec');
+    expect(specNames).toContain('plg_cua_driver_cua_active_window');
+    const localExec = CUA_DRIVER_TOOLS.find((t) => t.name === 'local_exec')!;
+    expect(localExec.destructiveHint).toBe(true);
+    expect(localExec.description).toMatch(/NOT on the Host/i);
+
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-exec', label: 'Studio', platform: 'linux', cuaEnabled: true }),
+    });
+    const cmdPromise = fetch(`${server.url}/local/plugins/desk-exec/cua-driver/command`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        command: 'local_exec',
+        args: { command: 'hostname' },
+        timeoutMs: 5000,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const pendRes = await fetch(`${server.url}/local/computers/desk-exec/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const pendJson = (await pendRes.json()) as {
+      commands: { requestId: string; action: string; args: { command?: string } }[];
+    };
+    expect(pendJson.commands.length).toBe(1);
+    const cmd = pendJson.commands[0]!;
+    expect(cmd.action).toBe('local_exec');
+    expect(cmd.args.command).toBe('hostname');
+
+    const submitRes = await fetch(`${server.url}/local/computers/desk-exec/cua/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestId: cmd.requestId,
+        result: {
+          ok: true,
+          action: 'cua_local_exec',
+          data: { exitCode: 0, stdout: 'studio\n', stderr: '', timedOut: false, truncated: false },
+        },
+      }),
+    });
+    expect(submitRes.status).toBe(200);
+    const cmdRes = await cmdPromise;
+    const cmdJson = (await cmdRes.json()) as {
+      ok: boolean;
+      data: { result: { ok: boolean; data: { exitCode: number; stdout: string } } };
+    };
+    expect(cmdJson.ok).toBe(true);
+    expect(cmdJson.data.result.data.exitCode).toBe(0);
+    expect(cmdJson.data.result.data.stdout).toBe('studio\n');
   });
 });

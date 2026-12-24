@@ -10,6 +10,7 @@ import {
   type CuaPlatformAdapter,
 } from '../src/main/cua-driver.js';
 import { HostBridge } from '../src/main/host-bridge.js';
+import { LocalPermissionStore } from '../src/main/local-permissions.js';
 
 const tempDirs: string[] = [];
 async function makeStore(): Promise<CredentialStore> {
@@ -187,6 +188,61 @@ describe('CuaDriver', () => {
       await driver.executeCommand('cua_mouse_move', { x: 50 + i, y: 50 });
     }
     expect(driver.getActionLog().length).toBe(10);
+  });
+
+  it('runs local_exec on the desktop and returns exitCode/stdout/stderr under data', async () => {
+    const { adapter } = createMockAdapter();
+    const driver = new CuaDriver({ adapter });
+
+    const res = await driver.executeCommand('local_exec', {
+      command: process.execPath,
+      args: ['-e', 'console.log("hello-local"); console.error("warn-local")'],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe('cua_local_exec');
+    const data = res.data as { exitCode: number; stdout: string; stderr: string };
+    expect(data.exitCode).toBe(0);
+    expect(data.stdout).toContain('hello-local');
+    expect(data.stderr).toContain('warn-local');
+
+    const fail = await driver.executeCommand('plg_cua_driver_local_exec', {
+      command: process.execPath,
+      args: ['-e', 'process.exit(3)'],
+    });
+    expect(fail.ok).toBe(false);
+    expect((fail.data as { exitCode: number }).exitCode).toBe(3);
+
+    await expect(driver.executeCommand('local_exec', { command: '  ' })).rejects.toThrow(
+      /non-empty command/i,
+    );
+    // Sensitive-path guard: cwd inside ~/.ssh is blocked before spawn.
+    await expect(
+      driver.executeCommand('local_exec', {
+        command: process.execPath,
+        args: ['-e', 'console.log(1)'],
+        cwd: path.join(os.homedir(), '.ssh'),
+      }),
+    ).rejects.toThrow(/protected/i);
+  });
+
+  it('local_exec is mutating: permission store never/ask blocks it honestly', async () => {
+    const { adapter } = createMockAdapter();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-perm-'));
+    tempDirs.push(dir);
+    const store = new LocalPermissionStore({ baseDir: dir, defaultPermission: 'never' });
+    const driver = new CuaDriver({ adapter, permissionStore: store });
+    await expect(
+      driver.executeCommand('local_exec', { command: process.execPath, args: ['-e', '1'] }),
+    ).rejects.toThrow(/denied|never|permission/i);
+
+    const askStore = new LocalPermissionStore({
+      baseDir: path.join(dir, 'ask'),
+      defaultPermission: 'ask',
+    });
+    const askDriver = new CuaDriver({ adapter, permissionStore: askStore });
+    await expect(
+      askDriver.executeCommand('local_exec', { command: process.execPath, args: ['-e', '1'] }),
+    ).rejects.toThrow(/approval/i);
   });
 
   it('halts in-flight wait and blocks further actions on emergencyStop until reset', async () => {
