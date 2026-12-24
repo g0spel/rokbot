@@ -78,6 +78,12 @@ export interface CuaScreenshotResult {
   durationMs: number;
 }
 
+export type CuaTypeTextMethod = 'xdotool' | 'clipboard-paste';
+
+export interface CuaTypeTextResult {
+  method?: CuaTypeTextMethod;
+}
+
 export interface CuaPlatformAdapter {
   platform: DesktopPlatform;
   getDisplays(): Promise<CuaDisplayDescriptor[]> | CuaDisplayDescriptor[];
@@ -97,7 +103,7 @@ export interface CuaPlatformAdapter {
   mouseClick(x: number, y: number, button: 'left' | 'right' | 'middle', clickCount: 1 | 2 | 3): Promise<void>;
   mouseDrag(fromX: number, fromY: number, toX: number, toY: number, button: 'left' | 'right', durationMs: number): Promise<void>;
   mouseScroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
-  typeText(text: string, delayMs: number): Promise<void>;
+  typeText(text: string, delayMs: number): Promise<CuaTypeTextResult | void>;
   hotkey(keys: string[]): Promise<void>;
   clipboardRead(): Promise<string>;
   clipboardWrite(text: string): Promise<void>;
@@ -598,8 +604,11 @@ export class CuaDriver {
           typeof args.delayMs === 'number' && Number.isFinite(args.delayMs)
             ? Math.min(200, Math.max(0, Math.round(args.delayMs)))
             : 0;
-        await this.adapter.typeText(text, delayMs);
-        return { typedLength: text.length };
+        const typeResult = await this.adapter.typeText(text, delayMs);
+        return {
+          typedLength: text.length,
+          ...(typeResult?.method ? { method: typeResult.method } : {}),
+        };
       }
 
       case 'cua_hotkey': {
@@ -756,6 +765,8 @@ export interface ElectronCuaDeps {
     openExternal(url: string): Promise<void>;
   };
   osExecRunner?: OsExecRunner;
+  /** Delay before restoring the previous clipboard after a paste fallback. */
+  clipboardPasteRestoreDelayMs?: number;
 }
 
 export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatformAdapter {
@@ -1080,7 +1091,62 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
       await osInput.execute({ type: 'mouseScroll', x, y, deltaX, deltaY });
     },
     typeText: async (text, delayMs) => {
-      await osInput.execute({ type: 'typeText', text, delayMs });
+      // xdotool type only handles characters in the current keyboard mapping
+      // and fails on multi-byte text (verified on KDE Wayland: Chinese input
+      // errors with "Invalid multi-byte sequence"). On Linux, route any
+      // non-ASCII text through clipboard + ctrl+v instead, which pastes
+      // Unicode intact into regular GUI apps. Terminals that expect
+      // ctrl+shift+v are a known boundary; no app detection is attempted.
+      if (deps.platform !== 'linux' || !/[^\x00-\x7F]/.test(text)) {
+        await osInput.execute({ type: 'typeText', text, delayMs });
+        return deps.platform === 'linux' ? { method: 'xdotool' as const } : undefined;
+      }
+      let previous: string;
+      try {
+        previous = await deps.clipboard.readText();
+      } catch (err) {
+        throw new Error(
+          `type_text clipboard paste fallback failed reading current clipboard: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      try {
+        await deps.clipboard.writeText(text);
+      } catch (err) {
+        throw new Error(
+          `type_text clipboard paste fallback failed writing clipboard: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      // Only a non-empty previous text can be restored faithfully: an empty
+      // read may mean an empty clipboard or non-text content (e.g. an
+      // image), and writing '' back would destroy the latter. In that case
+      // the pasted text stays on the clipboard.
+      const restorePrevious = async (): Promise<void> => {
+        if (!previous) return;
+        const restoreDelayMs = Math.min(
+          2000,
+          Math.max(0, Math.round(deps.clipboardPasteRestoreDelayMs ?? 200)),
+        );
+        if (restoreDelayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, restoreDelayMs));
+        }
+        await deps.clipboard.writeText(previous);
+      };
+      try {
+        await osInput.execute({ type: 'hotkey', keys: ['ctrl', 'v'] });
+      } catch (err) {
+        await restorePrevious().catch(() => undefined);
+        throw new Error(
+          `type_text clipboard paste fallback failed sending ctrl+v: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      try {
+        await restorePrevious();
+      } catch (err) {
+        throw new Error(
+          `type_text paste was sent but restoring the previous clipboard failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return { method: 'clipboard-paste' as const };
     },
     hotkey: async (keys) => {
       await osInput.execute({ type: 'hotkey', keys });

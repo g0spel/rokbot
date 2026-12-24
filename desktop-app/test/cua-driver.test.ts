@@ -7,6 +7,7 @@ import {
   CUA_PLUGIN_ID,
   CuaDriver,
   CuaHostRelay,
+  createElectronPlatformAdapter,
   type CuaPlatformAdapter,
 } from '../src/main/cua-driver.js';
 import { HostBridge } from '../src/main/host-bridge.js';
@@ -276,5 +277,74 @@ describe('CuaDriver', () => {
     expect(postedResults[0]?.mimeType).toBe('image/png');
     expect(typeof postedResults[0]?.screenshotBase64).toBe('string');
     relay.stop();
+  });
+});
+
+
+describe('Linux type_text Unicode paste fallback', () => {
+  function createLinuxAdapter(opts: { clip?: string; failWrite?: boolean; failHotkey?: boolean } = {}) {
+    let clip = opts.clip ?? 'previous-clip';
+    const clipboardWrites: string[] = [];
+    let clipboardReads = 0;
+    const osCalls: Array<{ file: string; args: string[] }> = [];
+    const adapter = createElectronPlatformAdapter({
+      platform: 'linux',
+      screen: {
+        getAllDisplays: () => [],
+        getPrimaryDisplay: () => ({ id: 1 }),
+      },
+      clipboard: {
+        readText: () => {
+          clipboardReads += 1;
+          return clip;
+        },
+        writeText: (text: string) => {
+          if (opts.failWrite) throw new Error('clipboard unavailable');
+          clipboardWrites.push(text);
+          clip = text;
+        },
+      },
+      shell: { openExternal: async () => undefined },
+      clipboardPasteRestoreDelayMs: 0,
+      osExecRunner: async (file, args) => {
+        osCalls.push({ file, args });
+        if (opts.failHotkey) throw new Error('xdotool key failed');
+        return { stdout: '', stderr: '' };
+      },
+    });
+    return { adapter, osCalls, clipboardWrites, getClip: () => clip, getReads: () => clipboardReads };
+  }
+
+  it('keeps pure ASCII on the xdotool type path without touching the clipboard', async () => {
+    const { adapter, osCalls, clipboardWrites, getReads } = createLinuxAdapter();
+    const result = await adapter.typeText('hello-123', 0);
+    expect(result).toEqual({ method: 'xdotool' });
+    expect(osCalls).toEqual([
+      { file: 'xdotool', args: ['type', '--clearmodifiers', '--delay', '0', '--', 'hello-123'] },
+    ]);
+    expect(clipboardWrites).toEqual([]);
+    expect(getReads()).toBe(0);
+  });
+
+  it('pastes non-ASCII via clipboard + ctrl+v and restores the previous clipboard', async () => {
+    const { adapter, osCalls, clipboardWrites, getClip } = createLinuxAdapter();
+    const driver = new CuaDriver({ platform: 'linux', adapter });
+    const res = await driver.executeCommand('cua_type_text', { text: '中文键入测试' });
+    expect(res).toMatchObject({ ok: true, method: 'clipboard-paste', typedLength: 6 });
+    expect(osCalls).toEqual([{ file: 'xdotool', args: ['key', '--clearmodifiers', 'ctrl+v'] }]);
+    expect(clipboardWrites).toEqual(['中文键入测试', 'previous-clip']);
+    expect(getClip()).toBe('previous-clip');
+  });
+
+  it('fails honestly when the clipboard write fails and sends no keystroke', async () => {
+    const { adapter, osCalls } = createLinuxAdapter({ failWrite: true });
+    await expect(adapter.typeText('中文', 0)).rejects.toThrow(/clipboard paste fallback failed writing clipboard/);
+    expect(osCalls).toEqual([]);
+  });
+
+  it('restores the previous clipboard and fails honestly when ctrl+v fails', async () => {
+    const { adapter, getClip } = createLinuxAdapter({ failHotkey: true });
+    await expect(adapter.typeText('中文', 0)).rejects.toThrow(/failed sending ctrl\+v/);
+    expect(getClip()).toBe('previous-clip');
   });
 });
