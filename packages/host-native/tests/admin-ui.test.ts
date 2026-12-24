@@ -127,6 +127,26 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     expect(ADMIN_HTML).not.toContain('<input type="checkbox" id="lmIncludeCreds"');
   });
 
+  it('unwraps the { ok, config } media-config response before rendering saved settings', () => {
+    const match = /function normalizeMediaConfig\(resp\) \{[\s\S]*?\n  \}\n\n  async function loadMedia/.exec(ADMIN_HTML);
+    expect(match).toBeTruthy();
+    const normalizeMediaConfig = vm.runInNewContext(
+      match![0].replace(/\n\n  async function loadMedia$/, '') + '\nnormalizeMediaConfig;',
+    ) as (resp: unknown) => Record<string, unknown>;
+
+    const config = {
+      stt: { enabled: true, baseUrl: 'https://speech.example/v1', model: 'sensevoice-small' },
+      tts: { enabled: true, baseUrl: 'https://speech.example/v1', model: 'cosyvoice3', voice: 'anna' },
+      webSearch: { enabled: true, provider: 'duckduckgo', maxResults: 5 },
+    };
+    expect(normalizeMediaConfig({ ok: true, config })).toEqual(config);
+    expect(normalizeMediaConfig(config)).toEqual(config);
+    expect(normalizeMediaConfig(null)).toEqual({});
+    expect(ADMIN_HTML).toContain("state.mediaConfig = normalizeMediaConfig(await api('/media-config'));");
+    expect(ADMIN_HTML).toContain("state.mediaConfig = normalizeMediaConfig(await api('/media-config', { method: 'PUT'");
+    expect(ADMIN_HTML).toContain('var mc = normalizeMediaConfig(state.mediaConfig);');
+  });
+
   it('renders RokBot Living Logo, all 5 bot avatar styles with orb #1 default, and cleanroom QR SVG', () => {
     expect(BOT_AVATAR_STYLE_ORDER).toEqual(['orb', 'chassis', 'antenna', 'visor', 'pixel']);
     const serverLogo = renderLivingLogoSvg(48, 'srv', true);

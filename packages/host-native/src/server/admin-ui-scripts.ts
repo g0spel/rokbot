@@ -762,12 +762,19 @@ export const ADMIN_SCRIPTS = `
     }
   }
 
+  function normalizeMediaConfig(resp) {
+    if (resp && typeof resp === 'object' && resp.config && typeof resp.config === 'object') {
+      return resp.config;
+    }
+    return resp && typeof resp === 'object' ? resp : {};
+  }
+
   async function loadMedia() {
     try {
-      state.mediaConfig = await api('/media-config');
+      state.mediaConfig = normalizeMediaConfig(await api('/media-config'));
     } catch (e) {
       var settings = await api('/tenant-settings').catch(function () { return {}; });
-      state.mediaConfig = settings.mediaConfig || {
+      state.mediaConfig = settings.mediaConfig ? normalizeMediaConfig(settings.mediaConfig) : {
         realtimeVoice: { enabled: false, baseUrl: '', apiKey: '', model: 'gpt-4o-realtime-preview', voice: 'alloy' },
         stt: { enabled: false, baseUrl: '', apiKey: '', model: 'whisper-1' },
         tts: { enabled: false, baseUrl: '', apiKey: '', model: 'tts-1', voice: 'alloy' },
@@ -2024,7 +2031,7 @@ export const ADMIN_SCRIPTS = `
 
   /* ========================== 3. VOICE & MEDIA PAGE ========================== */
   function renderMediaPage() {
-    var mc = state.mediaConfig || {};
+    var mc = normalizeMediaConfig(state.mediaConfig);
     var rv = mc.realtimeVoice || {};
     var stt = mc.stt || {};
     var tts = mc.tts || {};
@@ -2820,7 +2827,7 @@ export const ADMIN_SCRIPTS = `
           }
         };
         try {
-          state.mediaConfig = await api('/media-config', { method: 'PUT', body: JSON.stringify(payload) });
+          state.mediaConfig = normalizeMediaConfig(await api('/media-config', { method: 'PUT', body: JSON.stringify(payload) }));
           toast(t('语音与媒体配置已保存', 'Media settings saved'), 'success');
           render();
         } catch (e) {
