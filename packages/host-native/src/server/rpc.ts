@@ -60,17 +60,23 @@ export function organicColorFor(name: string): string {
   return ORGANIC_COLORS[(nameHash(`color:${name}`) >>> 3) % ORGANIC_COLORS.length]!;
 }
 
-function readHostPackageVersion(): string {
-  try {
-    const raw = fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
-    const parsed = JSON.parse(raw) as { version?: string };
-    if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      return parsed.version.trim();
+export function readHostPackageVersion(moduleUrl: string = import.meta.url): string {
+  // The standalone release bundle lives in <install>/dist/, so the package
+  // manifest is one level up; in the source tree this file sits in
+  // packages/host-native/src/server/, two levels below the manifest.
+  // Try both layouts instead of assuming the source tree.
+  for (const candidate of ['../package.json', '../../package.json']) {
+    try {
+      const raw = fs.readFileSync(new URL(candidate, moduleUrl), 'utf8');
+      const parsed = JSON.parse(raw) as { version?: string };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // try the next candidate layout
     }
-  } catch {
-    // ignore and fall back
   }
-  return '0.1.8';
+  return '0.0.0';
 }
 
 export const HOST_VERSION = `${readHostPackageVersion()}-native`;
