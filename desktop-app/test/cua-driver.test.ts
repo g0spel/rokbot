@@ -7,6 +7,7 @@ import {
   CUA_PLUGIN_ID,
   CuaDriver,
   CuaHostRelay,
+  launchLinuxApp,
   type CuaPlatformAdapter,
 } from '../src/main/cua-driver.js';
 import { HostBridge } from '../src/main/host-bridge.js';
@@ -276,5 +277,57 @@ describe('CuaDriver', () => {
     expect(postedResults[0]?.mimeType).toBe('image/png');
     expect(typeof postedResults[0]?.screenshotBase64).toBe('string');
     relay.stop();
+  });
+});
+
+describe('launchLinuxApp', () => {
+  it('fails honestly for a nonexistent app', async () => {
+    await expect(
+      launchLinuxApp('definitely-not-a-real-app-xyz', [], { verifyMs: 300, applicationsDirs: [] }),
+    ).rejects.toThrow(/not found.*Supported forms/s);
+  });
+
+  it('fails honestly when the command exits immediately with an error', async () => {
+    await expect(
+      launchLinuxApp(process.execPath, ['-e', "console.error('boom-launch'); process.exit(3)"], {
+        verifyMs: 2000,
+      }),
+    ).rejects.toThrow(/exited within 2000ms \(exit code 3\): boom-launch/);
+  });
+
+  it('fails honestly when the command exits immediately with code 0', async () => {
+    await expect(
+      launchLinuxApp(process.execPath, ['-e', ''], { verifyMs: 2000 }),
+    ).rejects.toThrow(/exited within 2000ms \(exit code 0\)/);
+  });
+
+  it('succeeds for a long-lived process and returns its pid', async () => {
+    const res = await launchLinuxApp(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {
+      verifyMs: 300,
+    });
+    expect(res.launched).toBe(true);
+    expect(typeof res.pid).toBe('number');
+    // The verified process must still be alive (not killed by a timeout).
+    expect(() => process.kill(res.pid!, 0)).not.toThrow();
+    process.kill(res.pid!);
+  });
+
+  it('resolves a desktop-entry id through its Exec line', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-apps-'));
+    tempDirs.push(dir);
+    const script = path.join(dir, 'fake-app.mjs');
+    await fs.writeFile(script, 'setTimeout(() => {}, 10000);\n');
+    await fs.writeFile(
+      path.join(dir, 'org.example.FakeApp.desktop'),
+      ['[Desktop Entry]', 'Type=Application', 'Name=FakeApp', `Exec=${process.execPath} ${script} %U`, ''].join('\n'),
+    );
+    const res = await launchLinuxApp('org.example.FakeApp', [], {
+      verifyMs: 300,
+      applicationsDirs: [dir],
+    });
+    expect(res.launched).toBe(true);
+    expect(res.command).toBe(process.execPath);
+    expect(typeof res.pid).toBe('number');
+    process.kill(res.pid!);
   });
 });

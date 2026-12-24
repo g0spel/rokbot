@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -91,7 +92,7 @@ export interface CuaPlatformAdapter {
   getActiveWindow(): Promise<CuaWindowDescriptor | null>;
   listWindows(): Promise<CuaWindowDescriptor[]>;
   focusWindow(target: { windowId?: string; appName?: string; title?: string }): Promise<boolean>;
-  launchApp(target: { appName?: string; path?: string; args?: string[] }): Promise<{ launched: boolean; appName?: string }>;
+  launchApp(target: { appName?: string; path?: string; args?: string[] }): Promise<{ launched: boolean; appName?: string; pid?: number; command?: string }>;
   getUiTree(opts: { maxDepth: number; maxNodes: number }): Promise<{ appName: string; windowTitle: string; nodes: CuaUiNode[] }>;
   mouseMove(x: number, y: number): Promise<void>;
   mouseClick(x: number, y: number, button: 'left' | 'right' | 'middle', clickCount: 1 | 2 | 3): Promise<void>;
@@ -144,6 +145,190 @@ async function runExecFile(
     maxBuffer: 8 * 1024 * 1024,
   });
   return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+}
+
+export interface LinuxLaunchOptions {
+  /** How long the spawned process must stay alive before launch counts as verified. */
+  verifyMs?: number;
+  env?: NodeJS.ProcessEnv;
+  /** Override XDG applications dirs (tests). */
+  applicationsDirs?: string[];
+}
+
+const LINUX_LAUNCH_VERIFY_MS = 1500;
+
+/** Tokenize a desktop-entry Exec line, dropping %f/%U-style field codes. */
+function parseDesktopExec(execLine: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let hasCurrent = false;
+  for (let i = 0; i < execLine.length; i += 1) {
+    const ch = execLine[i]!;
+    if (ch === '\\' && i + 1 < execLine.length) {
+      current += execLine[i + 1];
+      hasCurrent = true;
+      i += 1;
+    } else if (ch === '"') {
+      inQuotes = !inQuotes;
+      hasCurrent = true;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      if (hasCurrent) {
+        tokens.push(current);
+        current = '';
+        hasCurrent = false;
+      }
+    } else {
+      current += ch;
+      hasCurrent = true;
+    }
+  }
+  if (hasCurrent) tokens.push(current);
+  return tokens
+    .map((t) => (t === '%%' ? '%' : t))
+    .filter((t) => !/^%[fFuUdDnNickvm]$/.test(t));
+}
+
+function linuxApplicationsDirs(env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
+  const dataHome = env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  dirs.push(path.join(dataHome, 'applications'));
+  const dataDirs = (env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(':').filter(Boolean);
+  for (const d of dataDirs) dirs.push(path.join(d, 'applications'));
+  return [...new Set(dirs)];
+}
+
+/** Resolve a desktop-entry id (e.g. "org.kde.kwrite") to its Exec argv, or null. */
+function resolveDesktopEntryArgv(
+  target: string,
+  env: NodeJS.ProcessEnv,
+  applicationsDirs?: string[],
+): string[] | null {
+  const fileNames = target.endsWith('.desktop') ? [target] : [`${target}.desktop`];
+  const candidates: string[] = [];
+  if (target.includes('/')) candidates.push(target);
+  for (const dir of applicationsDirs ?? linuxApplicationsDirs(env)) {
+    for (const name of fileNames) candidates.push(path.join(dir, name));
+  }
+  for (const file of candidates) {
+    let content: string;
+    try {
+      content = fsSync.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    let inEntry = false;
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('[')) {
+        inEntry = trimmed === '[Desktop Entry]';
+        continue;
+      }
+      if (inEntry && trimmed.startsWith('Exec=')) {
+        const argv = parseDesktopExec(trimmed.slice('Exec='.length).trim());
+        if (argv.length > 0) return argv;
+      }
+    }
+  }
+  return null;
+}
+
+function spawnAndVerifyLinuxApp(
+  command: string,
+  args: string[],
+  verifyMs: number,
+  env: NodeJS.ProcessEnv,
+): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env,
+    });
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8').slice(0, 4096 - stderr.length);
+    });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      // Still alive after the verify window: detach fully so the app
+      // outlives this client and never blocks its event loop.
+      child.stderr?.destroy();
+      child.unref();
+      resolve(child.pid);
+    }, verifyMs);
+    child.once('error', (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once('exit', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const detail = signal ? `signal ${signal}` : `exit code ${code ?? 'unknown'}`;
+      const firstStderrLine = stderr.trim().split(/\r?\n/)[0]?.trim();
+      const hint =
+        code === 0
+          ? ' (a single-instance app may have handed off to an already-running instance; verify with a screenshot)'
+          : '';
+      const err = new Error(
+        `launch_app: "${command}" exited within ${verifyMs}ms (${detail})${firstStderrLine ? `: ${firstStderrLine}` : ''}${hint}`,
+      ) as NodeJS.ErrnoException;
+      err.code = 'EARLY_EXIT';
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Launch a Linux app detached and verify it stays alive briefly.
+ *
+ * The previous implementation awaited execFile() with an 8s timeout: a
+ * long-lived GUI app was SIGTERM-killed by that timeout, and apps that quit
+ * gracefully on SIGTERM (exit 0) made the promise resolve, so launch_app
+ * reported success for a window it had just killed.
+ *
+ * `target` may be a command on PATH, an absolute/relative path, or a
+ * desktop-entry id such as "org.kde.kwrite".
+ */
+export async function launchLinuxApp(
+  target: string,
+  args: string[] = [],
+  options: LinuxLaunchOptions = {},
+): Promise<{ launched: true; appName: string; pid?: number; command: string }> {
+  const verifyMs = options.verifyMs ?? LINUX_LAUNCH_VERIFY_MS;
+  const env = options.env ?? process.env;
+  const attempts: Array<{ command: string; argv: string[] }> = [];
+  if (target.endsWith('.desktop')) {
+    const argv = resolveDesktopEntryArgv(target, env, options.applicationsDirs);
+    if (argv) attempts.push({ command: argv[0]!, argv: [...argv.slice(1), ...args] });
+  } else {
+    attempts.push({ command: target, argv: args });
+    if (!target.includes('/')) {
+      const argv = resolveDesktopEntryArgv(target, env, options.applicationsDirs);
+      if (argv) attempts.push({ command: argv[0]!, argv: [...argv.slice(1), ...args] });
+    }
+  }
+  let lastError: NodeJS.ErrnoException | undefined;
+  for (const attempt of attempts) {
+    try {
+      const pid = await spawnAndVerifyLinuxApp(attempt.command, attempt.argv, verifyMs, env);
+      return { launched: true, appName: target, pid, command: attempt.command };
+    } catch (err) {
+      lastError = err as NodeJS.ErrnoException;
+      // Only a missing command falls through to the desktop-entry attempt;
+      // an app that started and died is a real failure, report it as-is.
+      if (lastError.code !== 'ENOENT') throw lastError;
+    }
+  }
+  throw new Error(
+    `launch_app: "${target}" not found. Supported forms: a command on PATH (e.g. "kwrite"), ` +
+      `an executable path, or a desktop-entry id (e.g. "org.kde.kwrite").`,
+  );
 }
 
 function normalizeHotkeyCombo(keys: string[]): string {
@@ -1027,8 +1212,7 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
         return { launched: true, appName: appPath || appName || '' };
       }
       const target = appPath || appName || '';
-      await runExecFile(target, args);
-      return { launched: true, appName: target };
+      return launchLinuxApp(target, args);
     },
     getUiTree: async ({ maxDepth, maxNodes }) => {
       if (deps.platform === 'darwin') {
